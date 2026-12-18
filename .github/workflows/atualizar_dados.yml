@@ -1,0 +1,80 @@
+# Atualização automática: todo dia 5 (e quando você clicar em "Run workflow"),
+# o GitHub sobe um PostgreSQL temporário, baixa os dados novos do ONS, da CCEE
+# e da EPE, recria as camadas silver e gold, roda os testes de qualidade e,
+# se tudo passar, grava os CSVs de resultado de volta no repositório.
+name: Atualizar dados
+
+on:
+  schedule:
+    - cron: "0 9 5 * *"      # dia 5 de cada mês, 6h de Brasília
+  workflow_dispatch:          # botão manual em Actions > Atualizar dados
+
+permissions:
+  contents: write             # para gravar os CSVs atualizados
+
+jobs:
+  atualizar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres   # banco descartável, existe só durante a execução
+          POSTGRES_DB: ons
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready --health-interval 10s --health-timeout 5s --health-retries 5
+    env:
+      PGHOST: localhost
+      PGPORT: "5432"
+      PGUSER: postgres
+      PGPASSWORD: postgres
+      PGDATABASE: ons
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Instalar dependências
+        run: pip install -r requirements.txt
+
+      - name: Criar tabelas (bronze)
+        run: psql -v ON_ERROR_STOP=1 -f sql/01_schema.sql
+
+      - name: Atualizar curtailment (ONS, arquivos grandes)
+        run: python python/curtailment_ons.py
+
+      - name: Carregar ONS
+        run: python python/ingestao_ons.py
+
+      - name: Carregar CCEE (tenta a API; se o portal recusar, usa os CSVs do repositório)
+        run: python python/ingestao_ccee.py --atualizar || python python/ingestao_ccee.py
+
+      - name: Carregar EPE (PDE 2035)
+        run: python python/ingestao_epe.py
+
+      - name: Camadas silver e gold, risco e curva
+        run: |
+          psql -v ON_ERROR_STOP=1 -f sql/02_silver.sql
+          psql -v ON_ERROR_STOP=1 -f sql/03_gold.sql
+          psql -v ON_ERROR_STOP=1 -f sql/05_risco_portfolio.sql > /dev/null
+          psql -v ON_ERROR_STOP=1 -f sql/06_curva_expectativa.sql > /dev/null
+
+      - name: Testes de qualidade de dados
+        run: python python/testar.py
+
+      - name: Exportar resultados
+        run: |
+          psql -c "\copy (SELECT * FROM gold.portfolio_mensal ORDER BY mes, carteira) TO 'data/portfolio_mensal.csv' CSV HEADER DELIMITER ';'"
+          psql -c "\copy (SELECT * FROM gold.curva_expectativa_atual) TO 'data/curva_expectativa.csv' CSV HEADER DELIMITER ';'"
+
+      - name: Gravar no repositório (só se algo mudou)
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/
+          git diff --cached --quiet || git commit -m "Atualização automática dos dados ($(date +%Y-%m))"
+          git push
